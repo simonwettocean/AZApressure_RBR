@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 import xarray as xr
-from AZApressure_BPR import utilities
+from AZApressure_RBR import utilities
 import logging
 from scipy import stats, signal
 
@@ -87,102 +87,147 @@ def bootstr_corr(ts1, ts2, lev, n, detrend=True, outp=True):
         
     return corr, corr_signi
 
-def smooth_variable_with_polyfit(ds_AZA, varname="dP1", seqn=3, poly_degree=5):
+def fit_variable_with_linreg(ds_atmos_hourly, varname="dP1"):
     """
-    Smooth a variable in the dataset by fitting a polynomial, removing outliers,
-    and re-fitting the polynomial.
-
+    Do a linear fit of a variable in the dataset.
+    
     Parameters:
-        ds_AZA (xarray.Dataset): Input dataset.
-        varname (str): Name of the variable to smooth. Default is "dP1".
-        seqn (int): Sequence number to filter the data. Default is 3.
-        poly_degree (int): Degree of the polynomial fit. Default is 5.
+        ds_atmos_hourly (xarray.Dataset): Input dataset.
+        varname (str): Name of the variable to fit. Default is "dP1".
 
     Returns:
-        xarray.Dataset: Updated dataset with smoothed variable and intermediate results.
+        xarray.Dataset: Updated dataset with fitted variable.
     """
-    # Filter the dataset for the given sequence number
-    if 'SEQUENCE_NUM' in ds_AZA:
-        ds_seq = ds_AZA.where(ds_AZA['SEQUENCE_NUM'] == seqn, drop=True)
-    else:
-        ds_seq = ds_AZA
 
-    # Extract the variable and time
-    time = ds_seq['TIME'].values
-    values = ds_seq[varname].values
+    # Extract time
+    t = pd.to_datetime(ds_atmos_hourly['TIME'].values)
 
-    # Fit the first polynomial
-    coeffs = np.polyfit(time.astype(float), values, poly_degree)
-    polyfit_values = np.polyval(coeffs, time.astype(float))
-    if 'SEQUENCE_NUM' in ds_AZA:
-        polyfit_values_long = np.full_like(ds_AZA['TIME'].values, np.nan, dtype=float)
-        polyfit_values_long[ds_AZA['SEQUENCE_NUM'].values == seqn] = polyfit_values
-    else:
-        polyfit_values_long = polyfit_values
+    # Convert to seconds
+    t_rel = (t - t[0]).total_seconds()
 
-    # Calculate residuals and RMSE
-    residuals = values - polyfit_values
-    rmse = np.sqrt(np.mean(residuals**2))
+    # Extract y
+    y = ds_atmos_hourly['dP1'].values
 
-    # Identify outliers
-    outliers = np.abs(residuals) > 2 * rmse
+    # Mask out NaNs for the fit
+    mask = ~np.isnan(y)
 
-    # Exclude outliers in the first 50 days
-    first_50_days = time < (time[0] + np.timedelta64(50, 'D'))
-    outliers[first_50_days] = False
+    # Fit only the valid subset
+    coef = np.polyfit(t_rel[mask], y[mask], 1)
+    poly = np.poly1d(coef)
 
-    # Remove outliers
-    smoothed_values = values.copy()
-    smoothed_values[outliers] = np.nan
+    # Allocate full-length output filled with NaN
+    fit_full = np.full_like(y, np.nan, dtype=float)
 
-    # Smooth values with a 3 point triangular filter
-    smoothed_values = np.interp(
-        time.astype(float),
-        time[~np.isnan(smoothed_values)].astype(float),
-        smoothed_values[~np.isnan(smoothed_values)]
+    # Fill only valid positions
+    fit_full[mask] = poly(t_rel[mask])
+
+    # Store in dataset
+    ds_atmos_hourly['dP1_fit'] = xr.DataArray(
+        fit_full,
+        coords={'TIME': ds_atmos_hourly['TIME']},
+        dims=['TIME']
     )
-    smoothed_values = pd.Series(smoothed_values).rolling(window=3, center=True).apply(
-        lambda x: 0.25 * x[0] + 0.5 * x[1] + 0.25 * x[2] if len(x) == 3 else np.nan, raw=True
-    ).values
-    if 'SEQUENCE_NUM' in ds_AZA:
-        smoothed_values_long = np.full_like(ds_AZA['TIME'].values, np.nan, dtype=float)
-        smoothed_values_long[ds_AZA['SEQUENCE_NUM'].values == seqn] = smoothed_values
-    else:
-        smoothed_values_long = smoothed_values
+    ds_atmos_hourly = ds_atmos_hourly.reset_coords(names='dP1_fit', drop=False)
+
+    return ds_atmos_hourly
 
 
-    # Re-fit the polynomial after removing outliers
-    valid_indices = ~np.isnan(smoothed_values)
-    coeffs2 = np.polyfit(time[valid_indices].astype(float), smoothed_values[valid_indices], poly_degree)
-    polyfit_values2 = np.polyval(coeffs2, time.astype(float))
-    if 'SEQUENCE_NUM' in ds_AZA:
-        polyfit_values_long2 = np.full_like(ds_AZA['TIME'].values, np.nan, dtype=float)
-        polyfit_values_long2[ds_AZA['SEQUENCE_NUM'].values == seqn] = polyfit_values2
-    else:
-        polyfit_values_long2 = polyfit_values2
+# def smooth_variable_with_polyfit(ds_AZA, varname="dP1", seqn=3, poly_degree=5):
+#     """
+#     Smooth a variable in the dataset by fitting a polynomial, removing outliers,
+#     and re-fitting the polynomial.
 
-    # Add the first polynomial fit to the dataset
-    polyfit_name = f"{varname}_polyfit"
-    ds_AZA[polyfit_name] = (ds_AZA['TIME'].dims, polyfit_values_long)
-    ds_AZA[polyfit_name].attrs['description'] = f"Polynomial fit (degree={poly_degree}) of {varname}"
-    # Add polynomial coefficients and degree to attributes
-    ds_AZA[polyfit_name].attrs['coefficients'] = coeffs.tolist()
-    ds_AZA[polyfit_name].attrs['degree'] = poly_degree
+#     Parameters:
+#         ds_AZA (xarray.Dataset): Input dataset.
+#         varname (str): Name of the variable to smooth. Default is "dP1".
+#         seqn (int): Sequence number to filter the data. Default is 3.
+#         poly_degree (int): Degree of the polynomial fit. Default is 5.
 
-    # Add the second polynomial fit to the dataset
-    polyfit_name2 = f"{varname}_polyfit2"
-    ds_AZA[polyfit_name2] = (ds_AZA['TIME'].dims, polyfit_values_long2)
-    ds_AZA[polyfit_name2].attrs['description'] = f"Second polynomial fit (degree={poly_degree}) of {varname} after outlier removal"
-    # Add polynomial coefficients and degree to attributes
-    ds_AZA[polyfit_name2].attrs['coefficients'] = coeffs2.tolist()
-    ds_AZA[polyfit_name2].attrs['degree'] = poly_degree
+#     Returns:
+#         xarray.Dataset: Updated dataset with smoothed variable and intermediate results.
+#     """
+#     # Filter the dataset for the given sequence number
+#     if 'SEQUENCE_NUM' in ds_AZA:
+#         ds_seq = ds_AZA.where(ds_AZA['SEQUENCE_NUM'] == seqn, drop=True)
+#     else:
+#         ds_seq = ds_AZA
 
-    # Add the smoothed variable to the dataset
-    smooth_name = f"{varname}_smooth"
-    ds_AZA[smooth_name] = (ds_seq['TIME'].dims, smoothed_values_long)
-    ds_AZA[smooth_name].attrs['description'] = f"Smoothed {varname} using polynomial fit with outlier removal and 3-point triangular filter"
+#     # Extract the variable and time
+#     time = ds_seq['TIME'].values
+#     values = ds_seq[varname].values
 
-    return ds_AZA
+#     # Fit the first polynomial
+#     coeffs = np.polyfit(time.astype(float), values, poly_degree)
+#     polyfit_values = np.polyval(coeffs, time.astype(float))
+#     if 'SEQUENCE_NUM' in ds_AZA:
+#         polyfit_values_long = np.full_like(ds_AZA['TIME'].values, np.nan, dtype=float)
+#         polyfit_values_long[ds_AZA['SEQUENCE_NUM'].values == seqn] = polyfit_values
+#     else:
+#         polyfit_values_long = polyfit_values
+
+#     # Calculate residuals and RMSE
+#     residuals = values - polyfit_values
+#     rmse = np.sqrt(np.mean(residuals**2))
+
+#     # Identify outliers
+#     outliers = np.abs(residuals) > 2 * rmse
+
+#     # Exclude outliers in the first 50 days
+#     first_50_days = time < (time[0] + np.timedelta64(50, 'D'))
+#     outliers[first_50_days] = False
+
+#     # Remove outliers
+#     smoothed_values = values.copy()
+#     smoothed_values[outliers] = np.nan
+
+#     # Smooth values with a 3 point triangular filter
+#     smoothed_values = np.interp(
+#         time.astype(float),
+#         time[~np.isnan(smoothed_values)].astype(float),
+#         smoothed_values[~np.isnan(smoothed_values)]
+#     )
+#     smoothed_values = pd.Series(smoothed_values).rolling(window=3, center=True).apply(
+#         lambda x: 0.25 * x[0] + 0.5 * x[1] + 0.25 * x[2] if len(x) == 3 else np.nan, raw=True
+#     ).values
+#     if 'SEQUENCE_NUM' in ds_AZA:
+#         smoothed_values_long = np.full_like(ds_AZA['TIME'].values, np.nan, dtype=float)
+#         smoothed_values_long[ds_AZA['SEQUENCE_NUM'].values == seqn] = smoothed_values
+#     else:
+#         smoothed_values_long = smoothed_values
+
+
+#     # Re-fit the polynomial after removing outliers
+#     valid_indices = ~np.isnan(smoothed_values)
+#     coeffs2 = np.polyfit(time[valid_indices].astype(float), smoothed_values[valid_indices], poly_degree)
+#     polyfit_values2 = np.polyval(coeffs2, time.astype(float))
+#     if 'SEQUENCE_NUM' in ds_AZA:
+#         polyfit_values_long2 = np.full_like(ds_AZA['TIME'].values, np.nan, dtype=float)
+#         polyfit_values_long2[ds_AZA['SEQUENCE_NUM'].values == seqn] = polyfit_values2
+#     else:
+#         polyfit_values_long2 = polyfit_values2
+
+#     # Add the first polynomial fit to the dataset
+#     polyfit_name = f"{varname}_polyfit"
+#     ds_AZA[polyfit_name] = (ds_AZA['TIME'].dims, polyfit_values_long)
+#     ds_AZA[polyfit_name].attrs['description'] = f"Polynomial fit (degree={poly_degree}) of {varname}"
+#     # Add polynomial coefficients and degree to attributes
+#     ds_AZA[polyfit_name].attrs['coefficients'] = coeffs.tolist()
+#     ds_AZA[polyfit_name].attrs['degree'] = poly_degree
+
+#     # Add the second polynomial fit to the dataset
+#     polyfit_name2 = f"{varname}_polyfit2"
+#     ds_AZA[polyfit_name2] = (ds_AZA['TIME'].dims, polyfit_values_long2)
+#     ds_AZA[polyfit_name2].attrs['description'] = f"Second polynomial fit (degree={poly_degree}) of {varname} after outlier removal"
+#     # Add polynomial coefficients and degree to attributes
+#     ds_AZA[polyfit_name2].attrs['coefficients'] = coeffs2.tolist()
+#     ds_AZA[polyfit_name2].attrs['degree'] = poly_degree
+
+#     # Add the smoothed variable to the dataset
+#     smooth_name = f"{varname}_smooth"
+#     ds_AZA[smooth_name] = (ds_seq['TIME'].dims, smoothed_values_long)
+#     ds_AZA[smooth_name].attrs['description'] = f"Smoothed {varname} using polynomial fit with outlier removal and 3-point triangular filter"
+
+#     return ds_AZA
 
 def accel_timeseries_to_tilt(accx, accy, accz):
     """
